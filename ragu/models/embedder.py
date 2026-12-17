@@ -304,7 +304,11 @@ class EmbedderOpenAI(Embedder):
         logger.debug(f'Calling batch_embed_text with size {len(texts)}')
         merged_kwargs = self.kwargs | kwargs
 
-        truncated = [await self._truncated(t) for t in texts]
+        async def _trunc_one(text: str) -> str:
+            async with self._semaphore:
+                return await self._truncated(text)
+
+        truncated = await asyncio.gather(*(_trunc_one(t) for t in texts))
 
         sub_batches: list[list[str]] = [
             truncated[i:i + self.batch_size]

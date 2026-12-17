@@ -7,10 +7,16 @@ import numpy as np
 from graspologic_native import hierarchical_leiden
 from tqdm.asyncio import tqdm_asyncio
 
+from ragu.common.global_parameters import Settings
+from ragu.common.prompts import DEFAULT_PROMPT_TEMPLATES
+from ragu.common.prompts.default_models import EntityDescriptionModel
+from ragu.common.prompts.messages import render
+from ragu.common.prompts.prompt_storage import require_prompt_schema
 from ragu.graph.graph_builder_pipeline import GraphBuilderModule
 from ragu.graph.types import Entity, Relation
 from ragu.models.entity_deciders import BaseEntityDecider
 from ragu.models.embedder import Embedder
+from ragu.models.llm import LLM
 
 
 @dataclass(slots=True)
@@ -59,6 +65,8 @@ class EntityAligner(GraphBuilderModule):
         cluster_scope: Literal["off", "dense"] = "off",
         merge_mode: Literal["append"] = "append",
         random_seed: int = 0,
+        llm: LLM | None = None,
+        use_llm_merge: bool = False,
     ):
         if candidate_top_k < 1:
             raise ValueError("candidate_top_k must be positive")
@@ -74,6 +82,8 @@ class EntityAligner(GraphBuilderModule):
             raise ValueError("cluster_scope must be 'off' or 'dense'")
         if merge_mode != "append":
             raise ValueError("Only merge_mode='append' is supported")
+        if use_llm_merge and llm is None:
+            raise ValueError("use_llm_merge requires an LLM client")
 
         self.embedder = embedder
         self.decider = decider
@@ -85,6 +95,8 @@ class EntityAligner(GraphBuilderModule):
         self.cluster_scope = cluster_scope
         self.merge_mode = merge_mode
         self.random_seed = random_seed
+        self.llm = llm
+        self.use_llm_merge = use_llm_merge
         self.last_report = AlignmentReport()
 
     async def run(
@@ -93,6 +105,7 @@ class EntityAligner(GraphBuilderModule):
         relations: list[Relation],
         **kwargs: Any,
     ) -> tuple[list[Entity], list[Relation]]:
+        
         report = AlignmentReport(entities_before=len(entities))
         self.last_report = report
         if len(entities) < 2:
@@ -159,6 +172,7 @@ class EntityAligner(GraphBuilderModule):
 
         canonical_by_old_id: dict[str, str] = {}
         merged_by_canonical_id: dict[str, Entity] = {}
+        merged_components: list[tuple[list[Entity], Entity]] = []
         for component in components.values():
             canonical = self._canonical_entity(component)
             for entity in component:
@@ -166,7 +180,11 @@ class EntityAligner(GraphBuilderModule):
             if len(component) == 1:
                 merged_by_canonical_id[canonical.id] = canonical
             else:
-                merged_by_canonical_id[canonical.id] = self._merge_entities(component, canonical)
+                merged = self._merge_entities(component, canonical)
+                merged_by_canonical_id[canonical.id] = merged
+                merged_components.append((component, merged))
+        if self.use_llm_merge:
+            await self._llm_merge_entities(merged_components)
 
         merged_entities = [
             merged_by_canonical_id[canonical_by_old_id[entity.id]]
@@ -256,28 +274,47 @@ class EntityAligner(GraphBuilderModule):
             else {}
         )
         result: dict[int, dict[str, float]] = {}
+        count = len(entities)
+        entity_ids = [entity.id for entity in entities]
+        _, type_codes = np.unique(
+            [entity.entity_type.strip().casefold() for entity in entities],
+            return_inverse=True,
+        )
+        has_membership = np.empty(count, dtype=bool)
+        cluster_codes = np.zeros(count, dtype=np.int64)
+        if membership:
+            for index, entity in enumerate(entities):
+                has_membership[index] = entity.id in membership
+                cluster_codes[index] = membership.get(entity.id, 0)
 
-        for index, entity in enumerate(entities):
-            if not valid[index]:
-                result[index] = {}
-                continue
-            similarities = normalized @ normalized[index]
-            eligible = []
-            for candidate_index, candidate in enumerate(entities):
-                if candidate_index == index or not valid[candidate_index]:
+        block_size = 1024
+        for start in range(0, count, block_size):
+            end = min(start + block_size, count)
+            similarities = normalized[start:end] @ normalized.T
+            mask = (similarities >= self.dense_min_similarity) & valid[None, :]
+            mask &= type_codes[start:end, None] == type_codes[None, :]
+            if membership:
+                mask &= (
+                    (~has_membership[start:end])[:, None]
+                    | (~has_membership)[None, :]
+                    | (cluster_codes[start:end, None] == cluster_codes[None, :])
+                )
+            mask[np.arange(end - start), np.arange(start, end)] = False
+            for offset in range(end - start):
+                index = start + offset
+                if not valid[index]:
+                    result[index] = {}
                     continue
-                if not self._same_type(entity, candidate):
-                    continue
-                if similarities[candidate_index] < self.dense_min_similarity:
-                    continue
-                if not self._same_cluster(entity.id, candidate.id, membership):
-                    continue
-                eligible.append(candidate_index)
-            eligible.sort(key=lambda value: (-float(similarities[value]), entities[value].id))
-            result[index] = {
-                entities[value].id: float(similarities[value])
-                for value in eligible[:self.candidate_top_k]
-            }
+                row = similarities[offset]
+                eligible = np.flatnonzero(mask[offset])
+                ordered = sorted(
+                    eligible.tolist(),
+                    key=lambda candidate: (-float(row[candidate]), entity_ids[candidate]),
+                )
+                result[index] = {
+                    entity_ids[candidate]: float(row[candidate])
+                    for candidate in ordered[:self.candidate_top_k]
+                }
         return result
 
     def _community_membership(
@@ -362,6 +399,37 @@ class EntityAligner(GraphBuilderModule):
             report.rewritten_relations += 1
         return rewritten
 
+    async def _llm_merge_entities(
+        self,
+        merged_components: list[tuple[list[Entity], Entity]],
+    ) -> None:
+        if not merged_components:
+            return
+        instruction = DEFAULT_PROMPT_TEMPLATES["entity_merge"]
+        rendered = render(
+            instruction.messages,
+            entity=[merged for _, merged in merged_components],
+            member_names=[
+                [entity.entity_name for entity in component]
+                for component, _ in merged_components
+            ],
+            language=Settings.language,
+        )
+        require_prompt_schema(instruction, "entity_merge", EntityDescriptionModel)
+        response = await self.llm.batch_chat_completion(
+            conversations=[conversation.to_openai() for conversation in rendered],
+            output_schema=EntityDescriptionModel,
+            desc="Entity alignment merge",
+            continue_on_error=True,
+        )
+        for (_, merged), summary in zip(merged_components, response):
+            if summary is None:
+                continue
+            if summary.entity_name:
+                merged.entity_name = summary.entity_name
+            if summary.description:
+                merged.description = summary.description
+
     @staticmethod
     def _merge_entities(component: list[Entity], canonical: Entity) -> Entity:
         descriptions = []
@@ -414,12 +482,6 @@ class EntityAligner(GraphBuilderModule):
         if isinstance(item, (tuple, list)) and len(item) >= 3:
             return str(item[0]), int(item[1]), int(item[2])
         raise TypeError(f"Unsupported hierarchical_leiden output item: {item!r}")
-
-    @staticmethod
-    def _same_cluster(left: str, right: str, membership: dict[str, int]) -> bool:
-        if left not in membership or right not in membership:
-            return True
-        return membership[left] == membership[right]
 
     @staticmethod
     def _same_type(left: Entity, right: Entity) -> bool:

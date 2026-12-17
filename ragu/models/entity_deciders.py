@@ -1,7 +1,7 @@
+import asyncio
 import json
 import math
 from abc import ABC, abstractmethod
-from tqdm.asyncio import tqdm_asyncio
 
 from ragu.common.base import RaguGenerativeModule
 from ragu.common.global_parameters import Settings
@@ -156,9 +156,8 @@ class EntityDecider(BaseEntityDecider):
         if not candidates:
             return []
 
-        probabilities = await tqdm_asyncio.gather(
+        probabilities = await asyncio.gather(
             *[self._predicate_probability(entity, candidate) for candidate in candidates],
-            desc="Entity alignment",
         )
         return [
             EntityDecision(
